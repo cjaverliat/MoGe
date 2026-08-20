@@ -1,0 +1,17 @@
+[workspace]
+name = "moge"
+channels = ["conda-forge"]
+platforms = ["win-64"]
+
+[dependencies]
+python = "3.12.*"
+pip = "*"
+git = "*"   # utils3d_moge, pipeline and flex-gemm are git+https requirements
+
+# torch must be installed from the CUDA index before MoGe itself, otherwise pip
+# resolves torchvision from PyPI and drags in the CPU build of torch.
+# constraints.txt keeps it that way for every later `pip install`.
+[tasks]
+setup = "pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu129 && pip install -e . -c constraints.txt"
+app = "python -m moge.scripts.app"
+infer = "python -m moge.scripts.infer"
