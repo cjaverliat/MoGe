@@ -1,0 +1,6 @@
+# Keeps `pip install -e .` from replacing the CUDA torch build with the latest
+# CPU wheels from PyPI (torchvision>=0.19 otherwise pulls torch along with it).
+torch==2.8.0+cu129
+torchvision==0.23.0+cu129
+# OpenCV 5.x ships no OpenEXR writer, which the .exr outputs depend on.
+opencv-python-headless<5

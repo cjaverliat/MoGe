@@ -1,0 +1,23 @@
+[workspace]
+name = "moge"
+version = "3.0.0"
+description = "MoGe: accurate monocular geometry estimation"
+channels = ["conda-forge"]
+platforms = ["linux-64", "win-64"]
+
+# No CUDA toolkit or C++ compiler is required on either platform: the pinned
+# FlexGEMM commit builds no CUDA extension, and its kernels are Triton, which
+# comes from the triton (Linux) / triton-windows (Windows) markers in
+# pyproject.toml. The torch wheels carry their own CUDA runtime.
+[dependencies]
+python = "3.12.*"
+pip = "*"
+git = "*"   # utils3d_moge, pipeline and flex-gemm are git+https requirements
+
+# torch must be installed from the CUDA index before MoGe itself, otherwise pip
+# resolves torchvision from PyPI and drags in the CPU build of torch.
+# constraints.txt keeps it that way for every later `pip install`.
+[tasks]
+setup = "pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu129 && pip install -e . -c constraints.txt"
+app = "python -m moge.scripts.app"
+infer = "python -m moge.scripts.infer"
