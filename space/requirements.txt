@@ -1,0 +1,9 @@
+# Installs MoGe from the Space repository itself, which pulls the dependencies
+# declared in pyproject.toml (Linux markers select triton over triton-windows).
+-e .
+
+# ZeroGPU scheduling decorator used by moge/scripts/app.py.
+spaces
+
+# OpenCV 5.x ships no OpenEXR writer, which the .exr outputs depend on.
+opencv-python-headless<5

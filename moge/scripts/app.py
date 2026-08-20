@@ -79,7 +79,9 @@ def main(share: bool, pretrained_model_name_or_path: Optional[str], model_versio
         atexit.register(_delete)
 
     # Inference on GPU. 
-    @(spaces.GPU if HUGGINGFACE_SPACES_INSTALLED else lambda x: x)
+    # The default ZeroGPU budget of 60s is not enough for the first request, which
+    # also pays for the Triton kernel compilation inside flex_gemm.
+    @(spaces.GPU(duration=120) if HUGGINGFACE_SPACES_INSTALLED else lambda x: x)
     def run_with_gpu(image: np.ndarray, resolution_level: int, apply_mask: bool, refine_steps: int) -> Dict[str, np.ndarray]:
         image_tensor = torch.tensor(image, dtype=torch.float32, device=torch.device('cuda')).permute(2, 0, 1) / 255
         infer_kwargs = {
