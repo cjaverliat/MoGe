@@ -1,9 +1,23 @@
-# Installs MoGe from the Space repository itself, which pulls the dependencies
-# declared in pyproject.toml (Linux markers select triton over triton-windows).
--e .
+# The Space build mounts only this file, so `-e .` cannot see pyproject.toml.
+# The moge/ package sits at the Space root and imports without being installed,
+# so its dependencies are listed here directly instead.
+#
+# torch, torchvision and gradio are omitted on purpose: the Space image pins
+# them (torch<=2.11.0, gradio==6.25.0) on the same pip command line.
+click>=8.3.1
+numpy>=2
+opencv-python-headless<5   # OpenCV 5.x ships no OpenEXR writer, needed for .exr
+scipy>=1.8
+pillow
+matplotlib
+trimesh>=4.11
+huggingface-hub
+requests
+tqdm
+starlette
+utils3d_moge @ git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37
+pipeline @ git+https://github.com/EasternJournalist/pipeline.git@1c511390d90226c00c101f34b84df26a0f8789b4
+flex-gemm @ git+https://github.com/JeffreyXiang/FlexGEMM.git@b2fadb29d41846c7981ade6801ffc689fae119cf
 
 # ZeroGPU scheduling decorator used by moge/scripts/app.py.
 spaces
-
-# OpenCV 5.x ships no OpenEXR writer, which the .exr outputs depend on.
-opencv-python-headless<5
