@@ -281,8 +281,9 @@ def main(share: bool, pretrained_model_name_or_path: Optional[str], model_versio
                     with gr.Tab("Download"):
                         files = gr.File(type='filepath', label="Output Files")
 
-        if Path('example_images/moge3').exists():
-            example_image_paths = sorted(list(itertools.chain(*[Path('example_images/moge3').glob(f'*.{ext}') for ext in ['jpg', 'png', 'jpeg', 'JPG', 'PNG', 'JPEG']])))
+        example_image_dir = Path(_package_root, 'example_images')
+        if example_image_dir.exists():
+            example_image_paths = sorted(list(itertools.chain(*[example_image_dir.glob(f'*.{ext}') for ext in ['jpg', 'png', 'jpeg', 'JPG', 'PNG', 'JPEG']])))
             examples = gr.Examples(
                 examples = example_image_paths,
                 inputs=input_image,
