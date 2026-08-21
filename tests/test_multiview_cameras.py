@@ -58,6 +58,18 @@ def test_normalize_intrinsics():
         kn, np.array([[500 / 640, 0, 0.5], [0, 400 / 480, 0.5], [0, 0, 1]]))
 
 
+def test_save_ply_roundtrip(tmp_path):
+    pts = np.random.default_rng(0).normal(size=(100, 3)).astype(np.float32)
+    colors = np.random.default_rng(1).integers(
+        0, 255, size=(100, 3)).astype(np.uint8)
+    path = tmp_path / "out.ply"
+    multiview.save_ply(path, pts, colors)
+    text = path.read_bytes()
+    assert b"element vertex 100" in text
+    assert b"property float x" in text
+    assert b"property uchar red" in text
+
+
 def test_opengl_to_opencv_roundtrip():
     rng = np.random.default_rng(0)
     c2w = np.eye(4)

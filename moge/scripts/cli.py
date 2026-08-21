@@ -13,9 +13,10 @@ def cli():
     pass
 
 def main():
-    from moge.scripts import app, infer, infer_baseline, infer_panorama, eval_baseline, vis_data
+    from moge.scripts import app, infer, infer_baseline, infer_multiview, infer_panorama, eval_baseline, vis_data
     cli.add_command(app.main, name='app')
     cli.add_command(infer.main, name='infer')
+    cli.add_command(infer_multiview.main, name='infer_multiview')
     cli.add_command(infer_baseline.main, name='infer_baseline')
     cli.add_command(infer_panorama.main, name='infer_panorama')
     cli.add_command(eval_baseline.main, name='eval_baseline')

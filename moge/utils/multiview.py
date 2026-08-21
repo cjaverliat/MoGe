@@ -106,6 +106,39 @@ def load_camera_file(path: str | Path) -> list[Frame]:
     return _load_simple(data)
 
 
+def save_ply(
+    path: str | Path,
+    points: np.ndarray,
+    colors: np.ndarray | None = None,
+) -> None:
+    """Writes a binary little-endian PLY point cloud.
+
+    Args:
+        path: destination file.
+        points: (N, 3) coordinates.
+        colors: optional (N, 3) uint8 RGB.
+    """
+    points = np.ascontiguousarray(points, dtype="<f4")
+    n_points = len(points)
+    header = ["ply", "format binary_little_endian 1.0",
+              f"element vertex {n_points}",
+              "property float x", "property float y", "property float z"]
+    if colors is not None:
+        colors = np.ascontiguousarray(colors, dtype=np.uint8)
+        header += ["property uchar red", "property uchar green",
+                   "property uchar blue"]
+    header.append("end_header")
+    with open(path, "wb") as f:
+        f.write(("\n".join(header) + "\n").encode("ascii"))
+        if colors is None:
+            f.write(points.tobytes())
+        else:
+            record = np.zeros(
+                n_points, dtype=[("xyz", "<f4", 3), ("rgb", "u1", 3)])
+            record["xyz"], record["rgb"] = points, colors
+            f.write(record.tobytes())
+
+
 def uv_grid(height: int, width: int, device, dtype) -> torch.Tensor:
     """Pixel-center uv coordinates in [0, 1], shape (H, W, 2)."""
     u = (torch.arange(width, device=device, dtype=dtype) + 0.5) / width
