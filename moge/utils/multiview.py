@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -228,8 +229,22 @@ def consistency_energy(
     c2ws: list[torch.Tensor],
     huber_delta: float = 0.05,
     tau_occ: float = 0.05,
-) -> torch.Tensor:
-    """Mean robust cross-view log-depth disagreement over all pairs."""
+    return_count: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Mean robust cross-view log-depth disagreement over all pairs.
+
+    Args:
+        depths: per view (H, W) metric z-depth.
+        masks: per view (H, W) bool validity.
+        intrinsics: per view (3, 3) normalized intrinsics.
+        c2ws: per view (4, 4) OpenCV camera-to-world.
+        huber_delta: Huber transition point on the log residual.
+        tau_occ: relative occlusion tolerance.
+        return_count: if True, also return the number of valid pixels.
+
+    Returns:
+        The scalar energy, or ``(energy, valid_count)``.
+    """
     total = depths[0].new_zeros(())
     count = depths[0].new_zeros(())
     n_views = len(depths)
@@ -249,9 +264,9 @@ def consistency_energy(
                 huber_delta * (abs_r - 0.5 * huber_delta))
             total = total + (huber * weight).sum()
             count = count + weight.sum()
-    if count.item() == 0:
-        return depths[0].new_zeros(())
-    return total / count
+    energy = (depths[0].new_zeros(()) if count.item() == 0
+              else total / count)
+    return (energy, count) if return_count else energy
 
 
 def focal_from_intrinsics(
@@ -310,3 +325,205 @@ def init_gauges(
             log_scales.append(torch.zeros(
                 (), device=affine_points.device))
     return log_scales, shifts
+
+
+def optimize_consistency(
+    anchors: list[torch.Tensor],
+    raw_masks: list[torch.Tensor],
+    intrinsics_norm: list[torch.Tensor],
+    c2ws: list[torch.Tensor],
+    log_scales: list[torch.Tensor],
+    shifts: list[torch.Tensor],
+    steps: int = 15,
+    lr: float = 5e-3,
+    mu: float = 1.0,
+    huber_delta: float = 0.05,
+    tau_occ: float = 0.05,
+    gauges_only: bool = False,
+) -> tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]:
+    """Adam consistency projection around SSR anchors.
+
+    Variables: per-view raw log-depth residual fields r (unless
+    ``gauges_only``) and per-view (log_scale, shift). Objective:
+    ``consistency_energy(metric_depth(anchor + r, s, t)) +
+    mu * mean(r^2)``.
+
+    Returns:
+        Updated ``(raw_logzs = anchor + r, log_scales, shifts)``, all
+        detached.
+    """
+    n_views = len(anchors)
+    residuals = [
+        torch.zeros_like(a, requires_grad=not gauges_only)
+        for a in anchors]
+    log_scales = [s.clone().requires_grad_(True) for s in log_scales]
+    shifts = [t.clone().requires_grad_(True) for t in shifts]
+    params = log_scales + shifts + ([] if gauges_only else residuals)
+    optimizer = torch.optim.Adam(params, lr=lr)
+    for _ in range(steps):
+        optimizer.zero_grad()
+        depths = [
+            metric_depth(anchors[i] + residuals[i],
+                         log_scales[i], shifts[i])
+            for i in range(n_views)]
+        energy = consistency_energy(
+            depths, raw_masks, intrinsics_norm, c2ws,
+            huber_delta=huber_delta, tau_occ=tau_occ)
+        loss = energy
+        if not gauges_only:
+            loss = loss + mu * sum((r ** 2).mean() for r in residuals)
+        loss.backward()
+        optimizer.step()
+    return (
+        [(anchors[i] + residuals[i]).detach() for i in range(n_views)],
+        [s.detach() for s in log_scales],
+        [t.detach() for t in shifts],
+    )
+
+
+def refine_multiview(
+    model,
+    images: list[torch.Tensor],
+    intrinsics: list[np.ndarray],
+    c2ws: list[np.ndarray],
+    num_tokens: int = 3600,
+    refine_steps: int = 5,
+    consistency_steps: int = 15,
+    mu: float = 1.0,
+    polish: bool = True,
+    use_fp16: bool = False,
+) -> dict:
+    """Refines N calibrated views into mutually consistent depth maps.
+
+    Alternates MoGe-3's native sparse refinement step with a
+    differentiable cross-view consistency projection, then optionally a
+    gradient-domain polish. Model weights are never modified.
+
+    Args:
+        model: a MoGe-3 model exposing ``forward_coarse``,
+            ``_refine_logz`` and ``_remap_points``.
+        images: per view (3, H, W) RGB in [0, 1].
+        intrinsics: per view (3, 3) pixel-unit intrinsics.
+        c2ws: per view (4, 4) OpenCV camera-to-world.
+        num_tokens: number of base ViT tokens per view.
+        refine_steps: outer SSR/consistency alternations.
+        consistency_steps: Adam iterations per consistency step.
+        mu: weight of the prior anchoring residuals to the SSR output.
+        polish: run the final gradient-domain polish.
+        use_fp16: run the backbone under fp16 autocast.
+
+    Returns:
+        Dict of per-view lists at input resolution: ``depth`` (H, W),
+        ``points_world`` (H, W, 3), ``mask`` (H, W) bool, ``normal``
+        (H, W, 3) when the head exists, plus ``intrinsics_norm``,
+        ``log_scales`` and ``shifts``.
+    """
+    device = images[0].device
+    n_views = len(images)
+
+    raw_coords, raw_masks, features, normals = [], [], [], []
+    intrinsics_norm, aspect_ratios, metric_scales = [], [], []
+    for image, intrinsics_pix in zip(images, intrinsics):
+        img_h, img_w = image.shape[-2:]
+        with torch.no_grad(), torch.autocast(
+            device_type=device.type, dtype=torch.float16,
+            enabled=use_fp16,
+        ):
+            coarse = model.forward_coarse(image[None], num_tokens)
+        raw_coord = coarse['raw_coord'].float()
+        raw_coords.append(raw_coord)
+        features.append(coarse['features'][0])
+        normals.append(coarse.get('raw_normal', None))
+        metric_scales.append(coarse.get('metric_scale', None))
+        if 'raw_mask' in coarse:
+            mask = coarse['raw_mask'].float().squeeze(1).sigmoid() > 0.5
+        else:
+            mask = torch.ones(
+                raw_coord.shape[:3], dtype=torch.bool, device=device)
+        raw_masks.append(mask & torch.isfinite(raw_coord[..., 2]))
+        intrinsics_norm.append(torch.as_tensor(
+            normalize_intrinsics(intrinsics_pix, img_w, img_h),
+            dtype=torch.float32, device=device))
+        aspect_ratios.append(img_w / img_h)
+
+    c2ws_t = [torch.as_tensor(c, dtype=torch.float32, device=device)
+              for c in c2ws]
+    log_scales, shifts = init_gauges(
+        model, raw_coords, raw_masks, intrinsics_norm, aspect_ratios,
+        metric_scales)
+
+    # Work per view on (H', W') maps at the token grid resolution.
+    current_coords = [c[0] for c in raw_coords]     # (H', W', 3)
+    masks = [m[0] for m in raw_masks]               # (H', W')
+
+    depths = [metric_depth(c[..., 2], s, t)
+              for c, s, t in zip(current_coords, log_scales, shifts)]
+    _, valid_count = consistency_energy(
+        depths, masks, intrinsics_norm, c2ws_t, return_count=True)
+    if valid_count.item() == 0:
+        warnings.warn(
+            "No overlapping valid pixels between any view pair; "
+            "falling back to per-view refinement without consistency.")
+        consistency_steps = 0
+
+    if consistency_steps > 0:
+        _, log_scales, shifts = optimize_consistency(
+            [c[..., 2] for c in current_coords], masks, intrinsics_norm,
+            c2ws_t, log_scales, shifts, steps=50, mu=mu,
+            gauges_only=True)
+
+    for _ in range(refine_steps):
+        anchors = []
+        for view in range(n_views):
+            with torch.no_grad():
+                refined_logz = model._refine_logz(
+                    current_coords[view][None], features[view])
+            anchors.append(refined_logz[0].float())
+        if consistency_steps > 0:
+            anchors, log_scales, shifts = optimize_consistency(
+                anchors, masks, intrinsics_norm, c2ws_t, log_scales,
+                shifts, steps=consistency_steps, mu=mu)
+        current_coords = [
+            torch.cat([c[..., :2], a[..., None]], dim=-1)
+            for c, a in zip(current_coords, anchors)]
+
+    if polish and consistency_steps > 0:
+        polished = polish_depths(
+            [c[..., 2] for c in current_coords], masks, intrinsics_norm,
+            c2ws_t, log_scales, shifts)
+        current_coords = [
+            torch.cat([c[..., :2], p[..., None]], dim=-1)
+            for c, p in zip(current_coords, polished)]
+
+    out_depth, out_points, out_mask, out_normal = [], [], [], []
+    for view in range(n_views):
+        img_h, img_w = images[view].shape[-2:]
+        resize = lambda x: F.interpolate(
+            x[None, None], (img_h, img_w), mode='bilinear',
+            align_corners=False, antialias=False)[0, 0]
+        logz = resize(current_coords[view][..., 2])
+        depth = metric_depth(logz, log_scales[view], shifts[view])
+        mask = resize(masks[view].float()) > 0.5
+        out_depth.append(depth)
+        out_mask.append(mask)
+        out_points.append(transform_points(
+            unproject_depth(depth, intrinsics_norm[view]),
+            c2ws_t[view]))
+        if normals[view] is not None:
+            normal = F.interpolate(
+                normals[view].float(), (img_h, img_w), mode='bilinear',
+                align_corners=False, antialias=False)
+            out_normal.append(F.normalize(
+                normal[0].permute(1, 2, 0), dim=-1))
+
+    result = {
+        'depth': out_depth,
+        'points_world': out_points,
+        'mask': out_mask,
+        'intrinsics_norm': intrinsics_norm,
+        'log_scales': log_scales,
+        'shifts': shifts,
+    }
+    if out_normal:
+        result['normal'] = out_normal
+    return result
