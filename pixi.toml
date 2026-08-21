@@ -13,6 +13,7 @@ platforms = ["linux-64", "win-64"]
 python = "3.12.*"
 pip = "*"
 git = "*"   # utils3d_moge, pipeline and flex-gemm are git+https requirements
+pytest = ">=9.1.1,<10"
 
 # torch must be installed from the CUDA index before MoGe itself, otherwise pip
 # resolves torchvision from PyPI and drags in the CPU build of torch.
