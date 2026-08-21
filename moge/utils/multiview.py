@@ -414,17 +414,37 @@ def optimize_consistency(
     )
 
 
-def grad_preservation(
-    logz: torch.Tensor, ref: torch.Tensor, mask: torch.Tensor
+def deformation_field(
+    handles: torch.Tensor, height: int, width: int
 ) -> torch.Tensor:
-    """Penalizes deviation of spatial log-depth gradients from a ref."""
-    diff = logz - ref
-    gx = diff[:, 1:] - diff[:, :-1]
-    gy = diff[1:, :] - diff[:-1, :]
-    mx = (mask[:, 1:] & mask[:, :-1]).float()
-    my = (mask[1:, :] & mask[:-1, :]).float()
-    denom = (mx.sum() + my.sum()).clamp_min(1.0)
-    return ((gx ** 2 * mx).sum() + (gy ** 2 * my).sum()) / denom
+    """Bilinearly interpolates a coarse handle grid to (H, W).
+
+    Args:
+        handles: (gh, gw) control values, placed at the corners of the
+            output extent.
+        height: output height.
+        width: output width.
+
+    Returns:
+        (H, W) field.
+    """
+    if handles.shape == (1, 1):
+        return handles.expand(height, width)
+    return F.interpolate(
+        handles[None, None], (height, width), mode="bilinear",
+        align_corners=True)[0, 0]
+
+
+def _handle_smoothness(handles: torch.Tensor) -> torch.Tensor:
+    """Mean squared difference between neighbouring handles."""
+    terms = []
+    if handles.shape[0] > 1:
+        terms.append(((handles[1:] - handles[:-1]) ** 2).mean())
+    if handles.shape[1] > 1:
+        terms.append(((handles[:, 1:] - handles[:, :-1]) ** 2).mean())
+    if not terms:
+        return handles.new_zeros(())
+    return sum(terms)
 
 
 def polish_depths(
@@ -434,40 +454,69 @@ def polish_depths(
     c2ws: list[torch.Tensor],
     log_scales: list[torch.Tensor],
     shifts: list[torch.Tensor],
-    steps: int = 50,
-    lr: float = 2e-3,
-    lambda_grad: float = 4.0,
+    grid_schedule: tuple[tuple[int, int], ...] = (
+        (1, 1), (5, 7), (9, 12), (17, 24)),
+    steps: int = 100,
+    lr: float = 2e-2,
+    lambda_smooth: float = 1.0,
     huber_delta: float = 0.05,
     tau_occ: float = 0.05,
 ) -> list[torch.Tensor]:
-    """Gradient-domain final polish: consistency + detail preservation.
+    """Final polish over a coarse per-view log-depth deformation field.
 
-    Unlike optimize_consistency, values are free to move (no value
-    anchor); only the *spatial gradients* of log-depth are anchored, so
-    cross-view agreement can be reached without flattening the fine
-    detail recovered by SSR. Gauges are frozen.
+    The only variables are per-view handle grids added to the SSR log-
+    depth, bilinearly interpolated to full resolution and refined coarse
+    to fine. A free per-pixel correction would drift towards cross-view
+    consensus and blur the detail SSR recovered; a low-dimensional
+    deformation cannot distort structure within a grid cell, so the fine
+    detail survives by construction. Gauges are frozen.
+
+    Args:
+        raw_logzs: per view (H, W) raw log-depth to polish.
+        raw_masks: per view (H, W) bool validity.
+        intrinsics_norm: per view (3, 3) normalized intrinsics.
+        c2ws: per view (4, 4) camera-to-world.
+        log_scales: per view frozen log metric scale.
+        shifts: per view frozen z shift.
+        grid_schedule: handle grid sizes, coarse to fine; each level is
+            initialized from the previous one. Grid resolution trades
+            cross-view consistency against per-view accuracy; the
+            default stops where accuracy still matches single-view
+            inference.
+        steps: Adam iterations per level.
+        lr: Adam learning rate on the handles.
+        lambda_smooth: weight of the handle smoothness penalty.
+        huber_delta: Huber transition point on the log residual.
+        tau_occ: relative occlusion tolerance.
 
     Returns:
         Per-view polished raw log-depth maps, detached.
     """
     references = [z.detach().clone() for z in raw_logzs]
-    variables = [z.detach().clone().requires_grad_(True)
-                 for z in raw_logzs]
-    optimizer = torch.optim.Adam(variables, lr=lr)
-    for _ in range(steps):
-        optimizer.zero_grad()
-        depths = [
-            metric_depth(variables[i], log_scales[i], shifts[i])
-            for i in range(len(variables))]
-        energy = consistency_energy(
-            depths, raw_masks, intrinsics_norm, c2ws,
-            huber_delta=huber_delta, tau_occ=tau_occ)
-        detail = sum(
-            grad_preservation(variables[i], references[i], raw_masks[i])
-            for i in range(len(variables)))
-        (energy + lambda_grad * detail).backward()
-        optimizer.step()
-    return [v.detach() for v in variables]
+    handles = [z.new_zeros((1, 1)) for z in references]
+    for grid_height, grid_width in grid_schedule:
+        handles = [
+            deformation_field(h, grid_height, grid_width)
+            .detach().clone().requires_grad_(True) for h in handles]
+        optimizer = torch.optim.Adam(handles, lr=lr)
+        for _ in range(steps):
+            optimizer.zero_grad()
+            depths = [
+                metric_depth(
+                    references[i] + deformation_field(
+                        handles[i], *references[i].shape),
+                    log_scales[i], shifts[i])
+                for i in range(len(references))]
+            energy = consistency_energy(
+                depths, raw_masks, intrinsics_norm, c2ws,
+                huber_delta=huber_delta, tau_occ=tau_occ)
+            smoothness = sum(_handle_smoothness(h) for h in handles)
+            (energy + lambda_smooth * smoothness).backward()
+            optimizer.step()
+    return [
+        (references[i] + deformation_field(
+            handles[i], *references[i].shape)).detach()
+        for i in range(len(references))]
 
 
 def refine_multiview(
