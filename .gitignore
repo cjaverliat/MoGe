@@ -425,3 +425,6 @@ FodyWeavers.xsd
 /wandb
 # Downloaded CC0 source assets for tests/render_demo_scene.py
 tests/.assets/
+
+# Human3.6M frames are licence-restricted and must not be redistributed
+example_images/multiview_h36m/
