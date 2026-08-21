@@ -110,17 +110,19 @@ class MoGeModel(MoGeModelV2):
         refined_logz = logz + out_logz
         return refined_logz
 
-    def forward(
+    def forward_coarse(
         self,
         image: torch.Tensor,
         num_tokens: Union[int, torch.LongTensor],
-        refine_steps: int = 3,
-        refiner_detach_backbone: bool = True,
-        return_per_step: bool = False,
-    ) -> Dict[str, torch.Tensor]:
-        if refine_steps > 0 and not hasattr(self, 'refiner'):
-            raise ValueError("Refiner is not enabled but refine_steps > 0.")
+    ) -> Dict[str, Any]:
+        """
+        Backbone and heads only: the coarse factorized map, no refinement.
 
+        Returns a dict with 'features' (list of 5, the refiner uses features[0]),
+        'raw_coord' [B, H', W', 3] fp32 at (x/z, y/z, logz) where H' = base_h * 16,
+        and, when the corresponding heads exist, 'raw_normal' [B, 3, H', W'],
+        'raw_mask' [B, 1, H', W'] logits and 'metric_scale' [B].
+        """
         batch_size, _, img_h, img_w = image.shape
         device, dtype = image.device, image.dtype
 
@@ -154,14 +156,46 @@ class MoGeModel(MoGeModelV2):
             for head in ['normal_head', 'mask_head']
         )
         metric_scale = self.scale_head(cls_token) if hasattr(self, 'scale_head') else None
+        if metric_scale is not None:
+            metric_scale = metric_scale.squeeze(1).exp()
+
+        out: Dict[str, Any] = {'features': features}
+        if raw_coord is not None:   # raw_coord is B3HW at (x/z, y/z, logz)
+            out['raw_coord'] = raw_coord.permute(0, 2, 3, 1).float()    # BHW3
+        if normal is not None:
+            out['raw_normal'] = normal
+        if mask is not None:
+            out['raw_mask'] = mask
+        if metric_scale is not None:
+            out['metric_scale'] = metric_scale
+        return out
+
+    def forward(
+        self,
+        image: torch.Tensor,
+        num_tokens: Union[int, torch.LongTensor],
+        refine_steps: int = 3,
+        refiner_detach_backbone: bool = True,
+        return_per_step: bool = False,
+    ) -> Dict[str, torch.Tensor]:
+        if refine_steps > 0 and not hasattr(self, 'refiner'):
+            raise ValueError("Refiner is not enabled but refine_steps > 0.")
+
+        batch_size, _, img_h, img_w = image.shape
+
+        coarse = self.forward_coarse(image, num_tokens)
+        features = coarse['features']
+        normal = coarse.get('raw_normal', None)
+        mask = coarse.get('raw_mask', None)
+        metric_scale = coarse.get('metric_scale', None)
 
         # Refine point map in factorized coordinate space
         coord_per_step: List[torch.Tensor] = []
         coords: Optional[torch.Tensor] = None
         points: Optional[torch.Tensor] = None
         points_per_step: Optional[List[torch.Tensor]] = None
-        if raw_coord is not None: # raw_coord is B3HW at (x/z, y/z, logz)
-            current_coord = raw_coord.permute(0, 2, 3, 1).float() # BHW3 at (x/z, y/z, logz)
+        if 'raw_coord' in coarse:   # BHW3 at (x/z, y/z, logz)
+            current_coord = coarse['raw_coord']
             if return_per_step:
                 coord_per_step.append(current_coord)
 
@@ -202,8 +236,6 @@ class MoGeModel(MoGeModelV2):
         if mask is not None:
             mask = resize(mask)
             mask = mask.squeeze(1).sigmoid()
-        if metric_scale is not None:
-            metric_scale = metric_scale.squeeze(1).exp()
 
         return_dict = {
             'points': points,
