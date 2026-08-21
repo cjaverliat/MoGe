@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 
 import numpy as np
+import torch
+import torch.nn.functional as F
 
 
 @dataclasses.dataclass
@@ -99,3 +101,66 @@ def load_camera_file(path: str | Path) -> list[Frame]:
     if "transform_matrix" in first:
         return _load_transforms(data)
     return _load_simple(data)
+
+
+def uv_grid(height: int, width: int, device, dtype) -> torch.Tensor:
+    """Pixel-center uv coordinates in [0, 1], shape (H, W, 2)."""
+    u = (torch.arange(width, device=device, dtype=dtype) + 0.5) / width
+    v = (torch.arange(height, device=device, dtype=dtype) + 0.5) / height
+    vv, uu = torch.meshgrid(v, u, indexing="ij")
+    return torch.stack([uu, vv], dim=-1)
+
+
+def unproject_depth(
+    depth: torch.Tensor, intrinsics: torch.Tensor
+) -> torch.Tensor:
+    """Unprojects a z-depth map to camera-space points.
+
+    Args:
+        depth: (H, W) z-depth.
+        intrinsics: (3, 3) normalized intrinsics.
+
+    Returns:
+        (H, W, 3) camera-space points.
+    """
+    height, width = depth.shape
+    uv = uv_grid(height, width, depth.device, depth.dtype)
+    ones = torch.ones_like(uv[..., :1])
+    rays = torch.cat([uv, ones], dim=-1) @ torch.linalg.inv(intrinsics).T
+    return rays * depth[..., None]
+
+
+def transform_points(
+    points: torch.Tensor, matrix: torch.Tensor
+) -> torch.Tensor:
+    """Applies a (4, 4) homogeneous transform to (..., 3) points."""
+    return points @ matrix[:3, :3].T + matrix[:3, 3]
+
+
+def project_points(
+    points: torch.Tensor, intrinsics: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Projects camera-space points to normalized uv and z-depth.
+
+    Returns:
+        uv: (..., 2) in [0, 1] (unbounded outside the frustum).
+        depth: (...,) z-depth (may be <= 0 behind the camera).
+    """
+    depth = points[..., 2]
+    projected = points @ intrinsics.T
+    uv = projected[..., :2] / depth[..., None].clamp_min(1e-9)
+    return uv, depth
+
+
+def sample_map(map_: torch.Tensor, uv: torch.Tensor) -> torch.Tensor:
+    """Bilinearly samples an (H, W) or (H, W, C) map at uv in [0, 1]."""
+    squeeze = map_.ndim == 2
+    if squeeze:
+        map_ = map_[..., None]
+    grid = (uv * 2.0 - 1.0).reshape(1, 1, -1, 2)
+    sampled = F.grid_sample(
+        map_.permute(2, 0, 1)[None],
+        grid, mode="bilinear", align_corners=False,
+        padding_mode="border")
+    sampled = sampled[0, :, 0, :].T.reshape(*uv.shape[:-1], map_.shape[-1])
+    return sampled[..., 0] if squeeze else sampled
