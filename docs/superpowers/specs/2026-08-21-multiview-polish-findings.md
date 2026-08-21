@@ -1,21 +1,40 @@
 # Multiview Polish: Findings and Proposals
 
-**Date:** 2026-08-21
+**Date:** 2026-08-21 (metrics recomputed 2026-08-21 after a GT depth fix)
 **Status:** Current implementation measured; proposals not implemented
 **Code:** `moge/utils/multiview.py` (`polish_depths`, `deformation_field`)
 **Related:** `2026-08-21-multiview-ssr-design.md` (spec),
 `../plans/2026-08-21-multiview-ssr.md` (plan)
 
+> **Correction.** Every GT-derived number in the first version of this
+> document was wrong. `tests/render_testset.py` normalized the ray
+> directions returned by open3d's `create_rays_pinhole` while keeping
+> `t_hit`, which is expressed in those unnormalized units. GT depth was
+> therefore correct at the principal point and up to 28% short at the
+> corners. Fixed; all AbsRel figures below are recomputed and are roughly
+> 40% lower than previously reported. The `consistency` column never
+> touches GT and is unchanged. Every conclusion survives **except** the
+> GT consistency floor argument — see *Why the coarse field hits a wall*.
+
 ## Summary
 
 The polish step is the weakest part of the multiview refinement pipeline.
 The interleaved SSR/consistency outer loop does nearly all the work; the
-polish adds ~10% more cross-view consistency and cannot do better without
-trading away per-view accuracy. The reason is structural: after the outer
-loop the residual inconsistency is *high-frequency* (occlusion boundaries,
-fine shape), and every parameterization tried so far either cannot touch
-it (coarse fields) or fixes it by bending geometry toward cross-view
-consensus, which is not the same as truth.
+polish adds ~12% more cross-view consistency and cannot do better without
+trading away per-view accuracy. Every parameterization tried so far
+either cannot touch the residual (coarse fields) or fixes it by bending
+geometry toward cross-view consensus, which is not the same as truth.
+
+Two caveats added in the recomputation, both of which change how much
+weight this conclusion deserves:
+
+1. The claim that the residual is mostly irreducible occlusion-boundary
+   noise was based on a GT consistency floor that turned out to be a
+   rendering bug. The real floor is 33× lower, so there is substantial
+   real headroom left.
+2. The whole sweep runs on a test set that is far outside MoGe's domain,
+   where nothing can work — on an in-domain scene the same pipeline is
+   3.3× better than naive fusion. Re-measure before acting on any of it.
 
 ## Metrics used
 
@@ -33,6 +52,11 @@ All numbers on the pixel set common to the baseline and multiview masks
   discontinuities.
 - **median factor spread**: std over views of the median alignment factor
   — how much per-view gauge disagreement remains.
+- **Chamfer**: mean nearest-neighbour distance from the fused predicted
+  cloud to the GT cloud plus the reverse, in metres. Added in the
+  recomputation: the per-view AbsRel metrics all quotient out some part
+  of the gauge, and a fused point cloud is judged on absolute
+  world-space geometry, where that gauge matters.
 
 **AbsRel (median) is misleading here and AbsRel (affine) is the honest
 number.** The median metric aligns scale but leaves shift free, so it
@@ -42,12 +66,12 @@ accounts for most of the apparent multiview "regression":
 
 | | AbsRel (med) | AbsRel (affine) | median factor spread |
 |---|---|---|---|
-| single-view baseline | 0.0610 | 0.0489 | 1.486 ± 0.169 |
-| multiview, no polish | 0.0634 | **0.0479** | 1.394 ± **0.014** |
+| single-view baseline | 0.0383 | 0.0301 | 1.575 ± 0.178 |
+| multiview, no polish | 0.0408 | **0.0285** | 1.481 ± **0.022** |
 
-Views agree on scale 12× better after multiview refinement, and per-view
-*shape* is better than the baseline (0.0479 < 0.0489) — while the median
-metric reports a 4% regression.
+Views agree on scale 8× better after multiview refinement, and per-view
+*shape* is better than the baseline (0.0285 < 0.0301) — while the median
+metric reports a 7% regression.
 
 ## What was measured
 
@@ -61,6 +85,11 @@ anchor. Gauges frozen.
 |---|---|---|---|
 | off | 0.0479 | 0.0464 | 0.00067 |
 | free per-pixel | 0.0511 (+6.9%) | 0.0494 | 0.00037 |
+
+**Not recomputed** — this implementation was replaced by the deformation
+grid and no longer exists in the tree, so these two rows still carry the
+old inflated AbsRel scale and are comparable only to each other. The
+`consistency` values are unaffected by the GT bug and remain valid.
 
 Diagnosis: with only a gradient anchor, a per-view *value* field is free
 to slide. Degradation was the same size at interior pixels as overall, so
@@ -80,21 +109,27 @@ Robust-CVD's deformation spline and MEDeA's local scaling coefficients.
 
 Grid resolution is a clean monotone dial:
 
-| final grid | AbsRel (affine) | vs baseline | interior | consistency | vs baseline |
-|---|---|---|---|---|---|
-| no polish | 0.0479 | 0.978× | 0.0464 | 0.00067 | 0.097× |
-| 1×1 (global scale) | 0.0479 | 0.978× | 0.0464 | 0.00067 | 0.097× |
-| →5×7 | 0.0482 | 0.985× | 0.0467 | 0.00066 | 0.096× |
-| →9×12 | 0.0485 | 0.990× | 0.0470 | 0.00065 | 0.093× |
-| **→17×24 (default)** | **0.0486** | **0.994×** | **0.0471** | **0.00060** | **0.087×** |
-| →33×44 | 0.0509 | 1.039× | 0.0491 | 0.00051 | 0.073× |
-| →65×88 | 0.0548 | 1.121× | 0.0527 | 0.00034 | 0.049× |
-| *free per-pixel (old)* | *0.0511* | *1.045×* | *0.0494* | *0.00037* | *0.053×* |
+| final grid | AbsRel (affine) | vs baseline | interior | consistency | vs baseline | Chamfer |
+|---|---|---|---|---|---|---|
+| no polish | 0.0285 | 0.947× | 0.0250 | 0.00067 | 0.097× | 1.032 |
+| 1×1 (global scale) | 0.0284 | 0.943× | 0.0250 | 0.00067 | 0.097× | 1.028 |
+| →5×7 | 0.0286 | 0.950× | 0.0252 | 0.00066 | 0.095× | 1.029 |
+| →9×12 | 0.0287 | 0.954× | 0.0254 | 0.00065 | 0.094× | 1.022 |
+| **→17×24 (default)** | **0.0292** | **0.970×** | **0.0258** | **0.00059** | **0.085×** | **1.032** |
+| →33×44 | 0.0314 | 1.043× | 0.0278 | 0.00050 | 0.072× | 1.026 |
+| →65×88 | 0.0354 | 1.176× | 0.0311 | 0.00033 | 0.048× | 1.023 |
 
 The default stops at the last level where accuracy still beats
-single-view inference. Note that a 1×1 grid changes nothing: the outer
-loop already optimizes a per-view scale, so the polish only starts doing
-anything once the field is spatially varying.
+single-view inference (0.0292 < the baseline's 0.0301; 33×44's 0.0314
+does not). Note that a 1×1 grid changes nothing: the outer loop already
+optimizes a per-view scale, so the polish only starts doing anything
+once the field is spatially varying.
+
+The Chamfer column is flat at ~1.03 m across every configuration,
+because on this test set MoGe needs a scale of ~1.5 to match GT and no
+amount of polishing fixes a gauge error that large. Nothing here is
+measuring reconstruction quality — see *The test set is the wrong scene*
+below.
 
 **Conclusion:** the coarse-field family is exhausted. Everything below
 17×24 is nearly free but nearly useless; everything above buys
@@ -103,15 +138,23 @@ frontier as the free per-pixel version it replaced.
 
 ## Why the coarse field hits a wall
 
-After the outer loop, per-view gauges agree (median factor spread 0.014)
+After the outer loop, per-view gauges agree (median factor spread 0.022)
 and low-frequency shape agrees. What is left is:
 
 1. **Occlusion boundaries.** Bilinear sampling of the neighbour's depth
    straddles a discontinuity, producing residuals no smooth field can
-   remove. The GT itself has a consistency floor of 3.3e-4 on this test
-   set for exactly this reason — within a factor of two of what the
-   pipeline achieves (6.0e-4), so a large part of the remaining energy
-   may not be error at all.
+   remove.
+
+   > **Corrected.** This section previously claimed GT depth has a
+   > consistency floor of 3.3e-4 on this test set, "within a factor of
+   > two" of the pipeline's 6.0e-4, and concluded that much of the
+   > remaining energy might not be error at all. That floor was almost
+   > entirely the GT depth bug. Corrected GT self-consistency is
+   > **2e-5**, so the pipeline at 6.7e-4 sits **33× above** the floor,
+   > not within 2× of it. The remaining energy is overwhelmingly real
+   > disagreement, and there is far more headroom than this document
+   > originally concluded. Occlusion-boundary sampling is still a real
+   > effect, but it is a small part of the gap rather than most of it.
 2. **Fine shape disagreement.** Two views recover slightly different
    micro-geometry. Fixing it requires moving individual pixels, which is
    precisely the freedom that caused the drift.
@@ -119,6 +162,38 @@ and low-frequency shape agrees. What is left is:
 Any method that only reduces *disagreement* will keep walking toward the
 shared bias. Progress needs terms that are informative about which view
 is *right*, not merely about where they differ.
+
+## The test set is the wrong scene
+
+Every number above is measured on `tests/render_testset.py`: untextured,
+flat-shaded primitives on a bare ground plane. That is a fine fixture for
+the e2e test, which only asserts that multiview improves cross-view
+consistency *relative* to single-view. It is a bad scene for judging
+reconstruction, because it is far outside MoGe's domain — even stock
+single-view inference needs a scale of ~1.8 and a shift of ~0.6 m to
+match GT, and unprojecting depth that wrong flattens the scene into a
+slab.
+
+Measured against `tests/render_demo_scene.py` (a textured room: parquet
+floor, walls, furniture — see `example_images/multiview/README.md`),
+world-space Chamfer against exact GT, in metres:
+
+| scene | single-view fused | multiview | scale | shift |
+|---|---|---|---|---|
+| `render_testset` primitives | 1.024 | 1.032 | 1.48 ± 0.02 | — |
+| `render_demo_scene` room | 0.208 | **0.064** | 1.00 ± 0.01 | −0.02 |
+
+On the primitives the refinement cannot help at all — it makes four bad
+views agree with each other. On the in-domain room it is a 3.3× Chamfer
+improvement and a 4.4× accuracy improvement, and MoGe comes out
+essentially metric (scale 0.998).
+
+**Consequence for this document:** the polish sweep above concluded the
+coarse-field family is exhausted, but it concluded that on a scene where
+*nothing* can work. Any of the proposals below should be re-measured on
+the room scene before being judged. The e2e test should also grow an
+absolute-quality assertion — it currently cannot distinguish "multiview
+helped" from "multiview made four wrong views agree".
 
 ## Proposals
 
@@ -168,14 +243,63 @@ reusing `cross_view_residual`'s warp.
 
 ### 3. Occlusion-aware sampling instead of a better optimizer
 
-Cheapest of all, and worth doing before either of the above: much of the
-remaining energy may be sampling artifacts rather than geometry error.
-Options: sample the neighbour's depth with a min-filter or a
+Cheapest of all: sample the neighbour's depth with a min-filter or a
 discontinuity-aware kernel instead of plain bilinear; drop residuals
 whose sampling stencil straddles a depth edge (a mask derivable from the
-neighbour's own depth map). Measure the GT consistency floor (3.3e-4)
-before and after — if the floor drops, the pipeline's headroom was
-sampling noise, and the polish question partly dissolves.
+neighbour's own depth map).
+
+The original motivation — "much of the remaining energy may be sampling
+artifacts rather than geometry error, so the polish question partly
+dissolves" — is dead. It rested on the bogus 3.3e-4 GT floor. With the
+corrected floor at 2e-5 the pipeline has 33× of real headroom and
+nothing dissolves.
+
+**Status: implemented, measured, reverted.** It does not work.
+
+*As an objective*, gating looks excellent. Ranking GT, a globally
+scale-corrected output, and the pipeline output by energy — a valid
+objective must put GT first — on the room scene:
+
+| sampling | pipeline | GT | GT ranks | kept px |
+|---|---|---|---|---|
+| bilinear (current) | 5.2e-5 | 3.3e-5 | best | 2.83M |
+| nearest | 5.2e-5 | 2.8e-5 | best | 2.83M |
+| min-filter | 4.5e-5 | 1.1e-5 | best | 2.80M |
+| **bilinear + gate 0.02** | 2.0e-5 | **1.7e-7** | best | 2.64M |
+
+GT already ranks best under the plain bilinear sampler, so the objective
+was never invalid; gating widens the GT-vs-output separation from 1.6×
+to ~120× while keeping 93% of the pixels.
+
+*As an optimization target*, it is strictly worse, on both scenes:
+
+| scene / config | Chamfer | median factor | consistency (ungated) |
+|---|---|---|---|
+| room, no polish, gate off | **0.058** | 0.994 ± 0.003 | 6e-5 |
+| room, no polish, gate 0.02 | 0.160 | 0.972 ± 0.004 | 2e-4 |
+| room, polish, gate off | **0.061** | 0.994 ± 0.002 | 5e-5 |
+| room, polish, gate 0.02 | 0.156 | 0.974 ± 0.003 | 2e-4 |
+| room, polish, gate 0.05 | 0.135 | 0.978 ± 0.004 | 2e-4 |
+| primitives, no polish, gate off | **1.029** | 1.479 ± 0.022 | 6.7e-4 |
+| primitives, no polish, gate 0.02 | 1.103 | 1.532 ± 0.024 | 7.5e-4 |
+| primitives, polish, gate off | **1.032** | 1.479 ± 0.024 | 6.0e-4 |
+| primitives, polish, gate 0.02 | 1.117 | 1.538 ± 0.027 | 6.8e-4 |
+
+Chamfer degrades 2.8× on the room, and the *gauge* degrades with it
+(median factor 0.994 → 0.972). The gated solution is even worse under
+the plain ungated energy (2e-4 vs 6e-5), so this is not a metric
+artifact — it really is a worse solution.
+
+Mechanism: depth discontinuities are exactly the high-parallax pixels
+that pin the scale. Gating them removes the most informative
+constraints, so scale recovery degrades and everything downstream of it
+follows. A sharper *ranking* of fixed candidates is not the same thing
+as a better *optimization landscape*, and this is a clean example of the
+two coming apart.
+
+The `edge_tol` implementation was reverted; `moge/utils/multiview.py` is
+unchanged. If revisited, the gate should apply to the residual weighting
+only after the gauges are fixed, not during gauge estimation.
 
 ### 4. Confidence-weighted consensus
 
@@ -224,7 +348,26 @@ def absrel_affine(pred, gt, mask):
 
 Compare on the pixel set common to both masks, or the numbers are not
 comparable. Sweep `grid_schedule` by passing it through to
-`polish_depths`.
+`polish_depths` (`refine_multiview` does not expose it; wrap
+`multiview.polish_depths` with `functools.partial`).
+
+Two traps that produced wrong numbers the first time round, both worth
+re-checking in any new harness:
+
+- **open3d ray normalization.** `create_rays_pinhole` returns
+  *unnormalized* directions whose camera-space z component is 1, so
+  `t_hit` is already the z-depth. Normalizing the directions and
+  projecting onto the camera z axis silently shortens depth by `|d|` —
+  exact at the principal point, 28% short at the corners of a 640×480
+  frame at f=500. Validate any GT renderer against
+  `helpers.plane_depth`, which uses `multiview.uv_grid` and so shares
+  the pipeline's pixel-centre convention; agreement should be ~1e-7
+  relative.
+- **AbsRel hides gauge error.** Median-scale alignment quotients out
+  exactly the scale error, and affine alignment additionally quotients
+  out the shift, that determine whether the unprojected point cloud has
+  the right shape. A configuration can improve on both while the fused
+  reconstruction gets worse. Always report Chamfer alongside them.
 
 ## References
 
