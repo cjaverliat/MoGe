@@ -15,6 +15,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from . import geometry_torch
+
 
 @dataclasses.dataclass
 class Frame:
@@ -250,3 +252,61 @@ def consistency_energy(
     if count.item() == 0:
         return depths[0].new_zeros(())
     return total / count
+
+
+def focal_from_intrinsics(
+    intrinsics_norm: torch.Tensor, aspect_ratio: float
+) -> torch.Tensor:
+    """MoGe's scalar 'focal' from normalized fx (inverse of v3.py:311)."""
+    fx = intrinsics_norm[0, 0]
+    return 2.0 * fx * aspect_ratio / (1.0 + aspect_ratio ** 2) ** 0.5
+
+
+def metric_depth(
+    raw_logz: torch.Tensor,
+    log_scale: torch.Tensor,
+    shift: torch.Tensor,
+) -> torch.Tensor:
+    """Maps raw log-depth to metric z-depth: s * (exp(logz) + t)."""
+    return (torch.exp(log_scale)
+            * (torch.exp(raw_logz) + shift)).clamp_min(1e-6)
+
+
+def init_gauges(
+    model,
+    raw_coords: list[torch.Tensor],
+    raw_masks: list[torch.Tensor],
+    intrinsics_norm: list[torch.Tensor],
+    aspect_ratios: list[float],
+    metric_scales: list[torch.Tensor] | None = None,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Initializes per-view (log_scale, shift) with the focal pinned.
+
+    Args:
+        model: object providing ``_remap_points`` (MoGeModelV3 or stub).
+        raw_coords: per view (1, H, W, 3) at (x/z, y/z, logz).
+        raw_masks: per view (1, H, W) bool.
+        intrinsics_norm: per view (3, 3) normalized calibrated K.
+        aspect_ratios: per view W/H of the *input image*.
+        metric_scales: per view (1,) exp'd scale from the scale head,
+            or None.
+
+    Returns:
+        (log_scales, shifts): per-view scalar fp32 tensors.
+    """
+    log_scales, shifts = [], []
+    for idx, raw_coord in enumerate(raw_coords):
+        affine_points = model._remap_points(raw_coord)
+        focal = focal_from_intrinsics(
+            intrinsics_norm[idx], aspect_ratios[idx]
+        ).to(affine_points).expand(1)
+        _, shift = geometry_torch.recover_focal_shift(
+            affine_points, raw_masks[idx], focal=focal)
+        shifts.append(shift.reshape(()).float())
+        if metric_scales is not None and metric_scales[idx] is not None:
+            log_scales.append(
+                metric_scales[idx].reshape(()).float().log())
+        else:
+            log_scales.append(torch.zeros(
+                (), device=affine_points.device))
+    return log_scales, shifts
