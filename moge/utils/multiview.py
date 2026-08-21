@@ -381,6 +381,62 @@ def optimize_consistency(
     )
 
 
+def grad_preservation(
+    logz: torch.Tensor, ref: torch.Tensor, mask: torch.Tensor
+) -> torch.Tensor:
+    """Penalizes deviation of spatial log-depth gradients from a ref."""
+    diff = logz - ref
+    gx = diff[:, 1:] - diff[:, :-1]
+    gy = diff[1:, :] - diff[:-1, :]
+    mx = (mask[:, 1:] & mask[:, :-1]).float()
+    my = (mask[1:, :] & mask[:-1, :]).float()
+    denom = (mx.sum() + my.sum()).clamp_min(1.0)
+    return ((gx ** 2 * mx).sum() + (gy ** 2 * my).sum()) / denom
+
+
+def polish_depths(
+    raw_logzs: list[torch.Tensor],
+    raw_masks: list[torch.Tensor],
+    intrinsics_norm: list[torch.Tensor],
+    c2ws: list[torch.Tensor],
+    log_scales: list[torch.Tensor],
+    shifts: list[torch.Tensor],
+    steps: int = 100,
+    lr: float = 2e-3,
+    lambda_grad: float = 2.0,
+    huber_delta: float = 0.05,
+    tau_occ: float = 0.05,
+) -> list[torch.Tensor]:
+    """Gradient-domain final polish: consistency + detail preservation.
+
+    Unlike optimize_consistency, values are free to move (no value
+    anchor); only the *spatial gradients* of log-depth are anchored, so
+    cross-view agreement can be reached without flattening the fine
+    detail recovered by SSR. Gauges are frozen.
+
+    Returns:
+        Per-view polished raw log-depth maps, detached.
+    """
+    references = [z.detach().clone() for z in raw_logzs]
+    variables = [z.detach().clone().requires_grad_(True)
+                 for z in raw_logzs]
+    optimizer = torch.optim.Adam(variables, lr=lr)
+    for _ in range(steps):
+        optimizer.zero_grad()
+        depths = [
+            metric_depth(variables[i], log_scales[i], shifts[i])
+            for i in range(len(variables))]
+        energy = consistency_energy(
+            depths, raw_masks, intrinsics_norm, c2ws,
+            huber_delta=huber_delta, tau_occ=tau_occ)
+        detail = sum(
+            grad_preservation(variables[i], references[i], raw_masks[i])
+            for i in range(len(variables)))
+        (energy + lambda_grad * detail).backward()
+        optimizer.step()
+    return [v.detach() for v in variables]
+
+
 def refine_multiview(
     model,
     images: list[torch.Tensor],
