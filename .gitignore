@@ -423,3 +423,5 @@ FodyWeavers.xsd
 /tmp
 /tensorboard
 /wandb
+# Downloaded CC0 source assets for tests/render_demo_scene.py
+tests/.assets/
