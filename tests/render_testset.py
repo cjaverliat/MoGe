@@ -103,12 +103,10 @@ def render_testset(
         hits = scene.cast_rays(rays)
 
         t_hit = hits["t_hit"].numpy()
-        directions = rays.numpy()[..., 3:]
-        directions = directions / np.linalg.norm(
-            directions, axis=-1, keepdims=True)
-        # t_hit is along-ray distance; project onto the camera z axis.
-        depth = t_hit * (directions @ c2w[:3, 2])
-        depth = np.where(np.isfinite(t_hit), depth, np.inf)
+        # create_rays_pinhole returns *unnormalized* directions whose camera
+        # z component is 1, so t_hit is already the z-depth. Normalizing them
+        # while keeping t_hit shrinks depth by |d| (28% at the corners).
+        depth = np.where(np.isfinite(t_hit), t_hit, np.inf)
 
         valid = np.isfinite(t_hit)
         normals = hits["primitive_normals"].numpy()
