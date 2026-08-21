@@ -68,3 +68,7 @@ explicit = true
 [tool.uv.sources]
 torch = [{ index = "pytorch-cu130" }]
 torchvision = [{ index = "pytorch-cu130" }]
+
+[tool.pytest.ini_options]
+markers = ["e2e: needs GPU, network, open3d"]
+addopts = "-m 'not e2e'"

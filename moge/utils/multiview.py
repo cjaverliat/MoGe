@@ -434,9 +434,9 @@ def polish_depths(
     c2ws: list[torch.Tensor],
     log_scales: list[torch.Tensor],
     shifts: list[torch.Tensor],
-    steps: int = 100,
+    steps: int = 50,
     lr: float = 2e-3,
-    lambda_grad: float = 2.0,
+    lambda_grad: float = 4.0,
     huber_delta: float = 0.05,
     tau_occ: float = 0.05,
 ) -> list[torch.Tensor]:
