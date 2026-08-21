@@ -164,3 +164,89 @@ def sample_map(map_: torch.Tensor, uv: torch.Tensor) -> torch.Tensor:
         padding_mode="border")
     sampled = sampled[0, :, 0, :].T.reshape(*uv.shape[:-1], map_.shape[-1])
     return sampled[..., 0] if squeeze else sampled
+
+
+def cross_view_residual(
+    depth_a: torch.Tensor,
+    mask_a: torch.Tensor,
+    depth_b: torch.Tensor,
+    mask_b: torch.Tensor,
+    intrinsics_a: torch.Tensor,
+    intrinsics_b: torch.Tensor,
+    cam_a_to_b: torch.Tensor,
+    tau_occ: float = 0.05,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Log-depth reprojection residual of view a against view b.
+
+    For each pixel of a, unprojects with a's calibrated intrinsics,
+    transforms into b's camera, projects, and compares the projected
+    depth to b's depth sampled at the projected location:
+    ``e = log(d_b_sampled) - log(d_ab)``.
+
+    Occlusion rule: a point of `a` lying *behind* b's surface
+    (``e < -log(1 + tau_occ)``) is occluded in b, not inconsistent, and
+    is dropped. Points in front of b's surface keep their residual.
+
+    Returns:
+        residual: (H_a, W_a); zero where invalid.
+        weight: (H_a, W_a) float in {0, 1}.
+    """
+    pts_a = unproject_depth(depth_a, intrinsics_a)
+    pts_in_b = transform_points(pts_a, cam_a_to_b)
+    uv_b, d_ab = project_points(pts_in_b, intrinsics_b)
+
+    d_b = sample_map(depth_b, uv_b)
+    m_b = sample_map(mask_b.float(), uv_b)
+
+    margin_u = 0.5 / depth_b.shape[1]
+    margin_v = 0.5 / depth_b.shape[0]
+    in_frustum = (
+        (uv_b[..., 0] > margin_u) & (uv_b[..., 0] < 1 - margin_u)
+        & (uv_b[..., 1] > margin_v) & (uv_b[..., 1] < 1 - margin_v)
+        & (d_ab > 1e-6))
+    valid = (
+        mask_a & in_frustum & (m_b > 0.5)
+        & torch.isfinite(d_b) & (d_b > 1e-6)
+        & torch.isfinite(depth_a) & (depth_a > 1e-6))
+
+    residual = torch.where(
+        valid, torch.log(d_b.clamp_min(1e-9))
+        - torch.log(d_ab.clamp_min(1e-9)),
+        torch.zeros_like(depth_a))
+    not_occluded = residual >= -torch.log1p(torch.tensor(
+        tau_occ, device=depth_a.device))
+    weight = (valid & not_occluded).float()
+    return residual * weight, weight
+
+
+def consistency_energy(
+    depths: list[torch.Tensor],
+    masks: list[torch.Tensor],
+    intrinsics: list[torch.Tensor],
+    c2ws: list[torch.Tensor],
+    huber_delta: float = 0.05,
+    tau_occ: float = 0.05,
+) -> torch.Tensor:
+    """Mean robust cross-view log-depth disagreement over all pairs."""
+    total = depths[0].new_zeros(())
+    count = depths[0].new_zeros(())
+    n_views = len(depths)
+    w2cs = [torch.linalg.inv(c) for c in c2ws]
+    for a in range(n_views):
+        for b in range(n_views):
+            if a == b:
+                continue
+            residual, weight = cross_view_residual(
+                depths[a], masks[a], depths[b], masks[b],
+                intrinsics[a], intrinsics[b], w2cs[b] @ c2ws[a],
+                tau_occ=tau_occ)
+            abs_r = residual.abs()
+            huber = torch.where(
+                abs_r <= huber_delta,
+                0.5 * residual ** 2,
+                huber_delta * (abs_r - 0.5 * huber_delta))
+            total = total + (huber * weight).sum()
+            count = count + weight.sum()
+    if count.item() == 0:
+        return depths[0].new_zeros(())
+    return total / count
